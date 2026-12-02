@@ -150,7 +150,7 @@ func TestSendHEADPreservesExistingSession(t *testing.T) {
 		default:
 		}
 	}
-	srv.endSessionRequest()
+	srv.endSessionRequest(false)
 	if !w.stopped(stopTimeout) {
 		t.Fatal("existing download did not stop the server when complete")
 	}
@@ -208,7 +208,7 @@ func TestSendHEADDoesNotHoldDownloadOpen(t *testing.T) {
 	if active != 1 {
 		t.Errorf("in-flight HEAD counted as a download: %d active", active)
 	}
-	srv.endSessionRequest()
+	srv.endSessionRequest(false)
 	select {
 	case <-srv.stopped:
 	default:
