@@ -198,11 +198,11 @@ func TestSessionRequestsAreCounted(t *testing.T) {
 		t.Fatalf("second request: %q, %v", gotID, err)
 	}
 	w := startWaiting(srv)
-	srv.endSessionRequest()
+	srv.endSessionRequest(false)
 	if w.stopped(100 * time.Millisecond) {
 		t.Fatal("stopped while a request was still in progress")
 	}
-	srv.endSessionRequest()
+	srv.endSessionRequest(false)
 	if !w.stopped(stopTimeout) {
 		t.Fatal("did not stop after the last request")
 	}
@@ -335,11 +335,11 @@ func TestSessionStartsOnceUnderConcurrency(t *testing.T) {
 func TestSessionStopsTheServerOnce(t *testing.T) {
 	srv := newTestServer(t, false)
 	id, _ := srv.startSessionRequest("")
-	srv.endSessionRequest() // the count drops to zero: stop
+	srv.endSessionRequest(false) // the count drops to zero: stop
 	if _, err := srv.startSessionRequest(id); err != nil {
 		t.Fatal(err)
 	}
-	srv.endSessionRequest() // zero again: stopping again has no effect
+	srv.endSessionRequest(false) // zero again: stopping again has no effect
 	select {
 	case <-srv.stopped:
 	default:
@@ -607,5 +607,106 @@ func TestInterruptSignal(t *testing.T) {
 	upload.finish(t)
 	if !w.stopped(stopTimeout) {
 		t.Fatal("the server did not stop")
+	}
+}
+
+func TestSendSequentialRangesKeepServerUp(t *testing.T) {
+	// A downloader fetching the file in sequential ranges sends its next
+	// chunk request right after the previous one completes; the server must
+	// still be up for it.
+	content := bytes.Repeat([]byte("qrcp"), 1024)
+	srv := sendServer(t, content)
+	w := startWaiting(srv)
+	t.Cleanup(func() {
+		srv.Shutdown()
+		if !w.stopped(stopTimeout) {
+			t.Error("server did not stop during cleanup")
+		}
+	})
+	client := &http.Client{Timeout: 3 * time.Second}
+	ranges := []struct {
+		header string
+		lo, hi int
+	}{
+		{"bytes=0-2047", 0, 2048},
+		{"bytes=2048-4095", 2048, 4096},
+	}
+	var cookie *http.Cookie
+	for _, rg := range ranges {
+		req, err := http.NewRequest(http.MethodGet, srv.SendURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0")
+		req.Header.Set("Range", rg.header)
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("range %q: %v", rg.header, err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("range %q: reading body: %v", rg.header, err)
+		}
+		if resp.StatusCode != http.StatusPartialContent {
+			t.Fatalf("range %q: status %d, want %d", rg.header, resp.StatusCode, http.StatusPartialContent)
+		}
+		if want := content[rg.lo:rg.hi]; !bytes.Equal(got, want) {
+			t.Fatalf("range %q: received %d bytes, want %d", rg.header, len(got), len(want))
+		}
+		if cookie == nil {
+			cookies := resp.Cookies()
+			if len(cookies) != 1 || cookies[0].Name != cookieName {
+				t.Fatalf("first range GET did not get a session cookie: %v", cookies)
+			}
+			cookie = cookies[0]
+			// Let a completed download's shutdown settle, as it would in
+			// the wild before the next chunk request arrives.
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+}
+
+func TestStaleRangeGraceTimerDoesNotStopServer(t *testing.T) {
+	// A timer started by an earlier idle moment must not stop the server
+	// after a later chunk completed: only the newest timer may fire.
+	defer func(orig time.Duration) { rangeSessionGracePeriod = orig }(rangeSessionGracePeriod)
+	rangeSessionGracePeriod = 500 * time.Millisecond
+
+	srv := newTestServer(t, false)
+	id, err := srv.startSessionRequest("")
+	if err != nil || id == "" {
+		t.Fatalf("first request: %q, %v", id, err)
+	}
+	w := startWaiting(srv)
+	t.Cleanup(func() {
+		srv.Shutdown()
+		if !w.stopped(stopTimeout) {
+			t.Error("server did not stop during cleanup")
+		}
+	})
+
+	// t=0: chunk 1 completes, timer A starts (fires at >=500ms).
+	srv.endSessionRequest(true)
+	// Chunk 2 is admitted right away and stays in flight for 400ms.
+	if _, err := srv.startSessionRequest(id); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	// t=400ms: chunk 2 completes, timer B starts (fires at >=900ms).
+	srv.endSessionRequest(true)
+
+	// t=700ms: timer A has fired and must have found itself stale; timer B
+	// has not fired yet. On the buggy version the stale timer shut the
+	// server down here, 300ms after the last chunk.
+	if w.stopped(300 * time.Millisecond) {
+		t.Fatal("stale timer stopped the server during the next chunk's grace period")
+	}
+	// Timer B fires at t>=900ms: the server does stop after the last chunk.
+	if !w.stopped(stopTimeout) {
+		t.Fatal("did not stop after the last chunk's grace period")
 	}
 }
