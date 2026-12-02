@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/claudiodangelis/qrcp/qr"
 
@@ -58,6 +59,11 @@ type Server struct {
 	// activeRequests counts the non-HEAD requests of that browser in progress.
 	// The server stops when it drops to zero.
 	activeRequests int
+	// sessionActivity is bumped every time a request of the browser is
+	// admitted. A range-grace timer only stops the server if nothing new
+	// arrived since it started, so a stale timer left over from an earlier
+	// idle moment cannot cut a later chunk's grace short.
+	sessionActivity int64
 }
 
 // ReceiveTo sets the output directory
@@ -122,25 +128,52 @@ func (s *Server) startSessionRequest(cookieValue string) (newID string, err erro
 		}
 		s.sessionID = id
 		s.activeRequests++
+		s.sessionActivity++
 		return id, nil
 	}
 	if cookieValue != s.sessionID {
 		return "", errMismatchingSession
 	}
 	s.activeRequests++
+	s.sessionActivity++
 	return "", nil
 }
 
+// rangeSessionGracePeriod is how long the server stays up after the last
+// in-progress range request of a session completes. A downloader fetching
+// the file in sequential ranges sends its next chunk request right after
+// the previous one completes; shutting down at once would refuse it.
+// It is a var so tests can shorten it.
+var rangeSessionGracePeriod = 2 * time.Second
+
 // endSessionRequest stops the server when the last request of the session
-// is completed
-func (s *Server) endSessionRequest() {
+// is completed. When the completed request was a range request, the client
+// may not have the whole file yet, so the server waits a short grace period
+// and stops only if no further request of the session has arrived.
+func (s *Server) endSessionRequest(wasRange bool) {
 	s.mu.Lock()
 	s.activeRequests--
 	done := s.activeRequests == 0
+	gen := s.sessionActivity
 	s.mu.Unlock()
-	if done {
-		s.Shutdown()
+	if !done {
+		return
 	}
+	if !wasRange {
+		s.Shutdown()
+		return
+	}
+	time.AfterFunc(rangeSessionGracePeriod, func() {
+		s.mu.Lock()
+		// If a request was admitted after this timer started, a newer timer
+		// owns the shutdown decision and this one must not fire.
+		stale := s.sessionActivity != gen
+		idle := s.activeRequests == 0
+		s.mu.Unlock()
+		if !stale && idle {
+			s.Shutdown()
+		}
+	})
 }
 
 var errMismatchingSession = errors.New("mismatching cookie")
@@ -313,7 +346,7 @@ func New(cfg *config.Config) (*Server, error) {
 					http.SetCookie(w, &http.Cookie{Name: cookieName, Value: newID})
 				}
 				if r.Method != http.MethodHead {
-					defer app.endSessionRequest()
+					defer app.endSessionRequest(r.Header.Get("Range") != "")
 				}
 			}
 		}
