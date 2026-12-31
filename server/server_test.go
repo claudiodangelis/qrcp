@@ -590,6 +590,28 @@ func TestShutdownNeverBlocks(t *testing.T) {
 	(&Server{}).Shutdown()
 }
 
+func TestNewReturnsErrorWhenExternalIPFails(t *testing.T) {
+	orig := getExternalIP
+	defer func() { getExternalIP = orig }()
+	getExternalIP = func() (net.IP, error) {
+		return nil, errors.New("no IP could be found")
+	}
+
+	cfg := &config.Config{
+		Interface: "any",
+		Bind:      "0.0.0.0",
+		Port:      0,
+	}
+	srv, err := New(cfg)
+	if err == nil {
+		srv.Shutdown()
+		t.Fatal("expected error when external IP lookup fails, got nil")
+	}
+	if !strings.Contains(err.Error(), "no IP could be found") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestInterruptSignal(t *testing.T) {
 	// CTRL+C reaches the server as os.Interrupt
 	process, err := os.FindProcess(os.Getpid())
