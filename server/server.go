@@ -191,6 +191,8 @@ func (s *Server) Shutdown() {
 	s.stopOnce.Do(func() { close(s.stopped) })
 }
 
+var getExternalIP = util.GetExternalIP
+
 // New instance of the server
 func New(cfg *config.Config) (*Server, error) {
 
@@ -224,9 +226,10 @@ func New(cfg *config.Config) (*Server, error) {
 	// Use external IP when using `interface: any`, unless a FQDN is set
 	if bind == "0.0.0.0" && cfg.FQDN == "" {
 		fmt.Println("Retrieving the external IP...")
-		extIP, err := util.GetExternalIP()
+		extIP, err := getExternalIP()
 		if err != nil {
-			panic(err)
+			_ = listener.Close()
+			return nil, fmt.Errorf("failed to retrieve external IP: %w", err)
 		}
 		extIPString := extIP.String()
 		fmtstring := "%s:%d"
